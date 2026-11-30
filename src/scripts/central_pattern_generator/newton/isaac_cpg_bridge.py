@@ -257,32 +257,6 @@ def main():
         gait="tripod",
         device=DEVICE
     )
-
-    # Optimized Gains for { STRIDE_FWD_CMD = 0.010, STRIDE_LAT_CMD = 0.005 } 
-    """
-    cpg_controller.l2 = 0.00459
-    cpg_controller.k1 = 0.925
-    cpg_controller.k2 = 0.0134
-    cpg_controller.k3 = 1.0111
-    cpg_controller.epsilon = 0.5005
-    cpg_controller.total_period = 1.348
-    cpg_controller.coupling_strength = 0.1522
-    cpg_controller.b = 3.146
-    cpg_controller.f_touch = 43.25
-    cpg_controller.f_release = 13.81
-    """
-
-    # Optimized Gains for { STRIDE_FWD_CMD = 0.005, STRIDE_LAT_CMD = 0.010 }
-    cpg_controller.l2 = 0.00224
-    cpg_controller.k1 = 0.6437
-    cpg_controller.k2 = 0.0611
-    cpg_controller.k3 = 0.9433
-    cpg_controller.epsilon = 0.500
-    cpg_controller.total_period = 1.200
-    cpg_controller.coupling_strength = 0.4048
-    cpg_controller.b = 3.359
-    cpg_controller.f_touch = 45.68
-    cpg_controller.f_release = 6.87
     
     # Dynamically-computed standing pose
     standing_targets_deg = np.array(SILVER2_STANDING_ANGLES_DEG, dtype=np.float32).flatten()

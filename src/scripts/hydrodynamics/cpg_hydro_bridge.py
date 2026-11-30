@@ -76,6 +76,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from warp_hydrodynamics_wrapper import WarpHydrodynamicsWrapper
 from src.scripts.silver2_constants.isaac_constants import *
+from src.scripts.silver2_constants.twist_interface import TwistCommand, TwistMapper
 from src.scripts.central_pattern_generator.newton.warp_cpg_controller import WarpHexapodCPGController
 
 # Path Resolution & Simulation Parameters
@@ -100,17 +101,25 @@ STRIDE_FWD_CMD = 0.010
 STRIDE_LAT_CMD = 0.010
 WALKING_DIRECTION = SILVER2_DIRECTION_MAP["right"]
 
+twist_mapper = TwistMapper(
+    cpg_ref_speed=TARGET_SPEED,
+    cpg_max_stride_fwd=STRIDE_FWD_CMD,
+    cpg_max_stride_lat=STRIDE_LAT_CMD,
+    cpg_yaw_gain=0.05,
+)
+cmd = TwistCommand(vx=0.00, vy=0.00, wz=0.00)
+
 # Ocean Current Configuration
 # Leave as None to load globals.oceanCurrent from silver_hydro_config.json,
 # or set a 3-tuple (vx, vy, vz) in world frame [m/s] to override the JSON config.
-OCEAN_CURRENT_OVERRIDE = None
+OCEAN_CURRENT_OVERRIDE = (0.0, 0.00, 0.0)
 # Settle in still water so settled_pos / settled_rot remain a clean level baseline
 # before applying ocean current during the active locomotion trial.
-SETTLE_IN_STILL_WATER = True
+SETTLE_IN_STILL_WATER = False
 # Optionally ramp ocean current from 0 to target over RAMP_STEPS when settling in still water.
 RAMP_OCEAN_CURRENT = False
 
-TEST_DURATION_S = 6.0
+TEST_DURATION_S = 4.0
 NUM_SIM_STEPS = int(round(TEST_DURATION_S / SIM_DT))
 MAX_PHYS_ACCEL = 20.0
 RAMP_STEPS = 210
@@ -302,22 +311,6 @@ def main():
         device=DEVICE
     )
 
-    # Optimized Gains for Drag Crabbing
-    """
-    cpg_controller.update_parameters(
-        l2=0.00138,
-        k1=0.4500,
-        k2=0.1169,
-        k3=0.7353,
-        epsilon=0.4632,
-        total_period=1.345,
-        coupling_strength=0.4942,
-        b=3.481,
-        f_touch=2.80,
-        f_release=1.40
-    )
-    """
-
     # Optimized 5cm Clearance Crabbing Champion
     cpg_controller.update_parameters(
         l2=0.00502,
@@ -449,15 +442,16 @@ def main():
                 filtered_forces = 0.8 * filtered_forces + 0.2 * mean_forces[feet_to_canonical]
 
             contact_forces_wp = wp.from_torch(filtered_forces.contiguous(), dtype=wp.vec3)
+            cpg_cmd = twist_mapper.to_cpg(cmd, ramp=ramp)
             warp_targets = cpg_controller.compute_joint_targets(
                 default_feet_pos_body=calibrated_feet_body,
-                dir_angle_rad=WALKING_DIRECTION,
-                stride_forward=STRIDE_FWD_CMD,
-                stride_lateral=STRIDE_LAT_CMD,
-                yaw_rate=0.0,
-                yaw_gain=0.0,
-                ramp=ramp,
-                contact_forces=contact_forces_wp
+                dir_angle_rad=cpg_cmd.dir_angle_rad,
+                stride_forward=cpg_cmd.stride_forward,
+                stride_lateral=cpg_cmd.stride_lateral,
+                yaw_rate=cpg_cmd.yaw_rate,
+                yaw_gain=cpg_cmd.yaw_gain,
+                ramp=cpg_cmd.ramp_scale,
+                contact_forces=contact_forces_wp,
             )
 
             torch_targets = wp.to_torch(warp_targets).reshape(-1)

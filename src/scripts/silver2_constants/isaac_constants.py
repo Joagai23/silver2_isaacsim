@@ -48,13 +48,7 @@ SILVER2_DIRECTION_MAP = {
     "forward":         0.0,
     "left":            np.pi / 2.0,
     "backward":        np.pi,
-    "right":          -np.pi / 2.0,
-
-    # Diagonals
-    "forward_right":   -np.pi / 4.0,
-    "backward_right":  3.0 * np.pi / 4.0,
-    "backward_left":  -3.0 * np.pi / 4.0,
-    "forward_left":    np.pi / 4.0,
+    "right":          -np.pi / 2.0
 }
 
 # Explicit Stance Parameters

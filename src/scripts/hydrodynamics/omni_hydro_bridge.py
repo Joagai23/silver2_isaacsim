@@ -77,6 +77,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from warp_hydrodynamics_wrapper import WarpHydrodynamicsWrapper
 from src.scripts.silver2_constants.isaac_constants import *
+from src.scripts.silver2_constants.twist_interface import TwistCommand, TwistMapper
 from src.scripts.omnidirectional_gait.omnidirectional_gait_controller import OmnidirectionalGaitController
 
 # Path Resolution & Simulation Parameters
@@ -98,11 +99,12 @@ DECIMATION_RATIO = 4
 CTRL_DT = SIM_DT * DECIMATION_RATIO
 TARGET_SPEED = 0.200
 
-CPG_STEP_HEIGHT = 0.0502  # 0.010 
-CPG_GAIT_PERIOD = 1.99355 # 1.345
+CPG_STEP_HEIGHT = 0.05
+CPG_GAIT_PERIOD = 2.00
+
 # m/s
 CMD_VX = 0.000
-CMD_VY = -0.200
+CMD_VY = 0.200
 # rad/s
 CMD_WZ = 0.000
 
@@ -309,6 +311,10 @@ def main():
         gait_period=CPG_GAIT_PERIOD,
         device=DEVICE
     )
+
+    # Instantiate Twist Mapper for locomotion standardization
+    twist_mapper = TwistMapper()
+    cmd = TwistCommand(vx=CMD_VX, vy=CMD_VY, wz=CMD_WZ)
     
     # Dynamically-computed standing pose
     standing_targets_deg = np.array(SILVER2_STANDING_ANGLES_DEG, dtype=np.float32).flatten()
@@ -421,9 +427,6 @@ def main():
         # A. CPG Control Step (Decimated)
         if step % DECIMATION_RATIO == 0:
             ramp = min(1.0, (step + 1) / float(RAMP_STEPS))
-            vx = CMD_VX * ramp
-            vy = CMD_VY * ramp
-            wz = CMD_WZ * ramp
 
             if SETTLE_IN_STILL_WATER and RAMP_OCEAN_CURRENT:
                 hydro_calculator.set_ocean_current(active_ocean_current * ramp)
@@ -433,11 +436,12 @@ def main():
             equiv_t = phase_normalized * omni_gait_controller.T
 
             # Compute 3D Cartesian foot targets in Body Frame
-            # Flip velocities to adjust for Isaac Sim coordinate system
-            feet_targets_body = omni_gait_controller.compute_foot_trajectories(
-                t=equiv_t, vx=vy, vy=vx, wz=wz,
-                default_feet_body=default_feet_body
-            )
+            odg_cmd = twist_mapper.to_odg(cmd, ramp=ramp)
+            if odg_cmd.active:
+                feet_targets_body = omni_gait_controller.compute_foot_trajectories(
+                    t=equiv_t, vx=odg_cmd.vx, vy=odg_cmd.vy, wz=odg_cmd.wz,
+                    default_feet_body=default_feet_body,
+                )
 
             # Transform Body Frame -> Local Coxa Mount Frames
             feet_targets_local = omni_gait_controller.body_to_local_frame(feet_targets_body)

@@ -1,0 +1,23 @@
+teleop_twist_joy_node:
+  ros__parameters:
+    publish_stamped_twist: false   # Must be false for geometry_msgs/msg/Twist
+    require_enable_button: true
+    enable_button: 4               # LB: hold to move (deadman safety switch)
+    enable_turbo_button: 5         # RB: hold for max speed
+
+    axis_linear:
+      x: 1                         # Left stick vertical (+Up -> +Forward)
+      y: 0                         # Left stick horizontal (+Left -> +Left)
+    scale_linear:
+      x: 0.15                      # Regular speed [m/s]
+      y: 0.15
+    scale_linear_turbo:
+      x: 0.20                      # Turbo speed [m/s] (matches TwistMapper max)
+      y: 0.20
+
+    axis_angular:
+      yaw: 3                       # Right stick horizontal (change to 2 if Bluetooth)
+    scale_angular:
+      yaw: 0.40                    # Regular yaw rate [rad/s]
+    scale_angular_turbo:
+      yaw: 0.60                    # Turbo yaw rate [rad/s]

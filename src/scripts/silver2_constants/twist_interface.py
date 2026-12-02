@@ -53,9 +53,9 @@ class CPGCommand:
 class TwistMapper:
     def __init__(
         self,
-        max_vx: float = 0.25,
-        max_vy: float = 0.25,
-        max_wz: float = 0.80,
+        max_vx: float = 0.20,
+        max_vy: float = 0.20,
+        max_wz: float = 0.40,
         cpg_ref_speed: float = 0.20,
         cpg_max_stride_fwd: float = 0.010,
         cpg_max_stride_lat: float = 0.010,

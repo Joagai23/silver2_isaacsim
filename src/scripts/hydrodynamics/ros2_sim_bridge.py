@@ -1,0 +1,138 @@
+"""
+Lightweight rclpy bridge for SILVER2 Isaac Sim (Newton) standalone scripts.
+
+Provides:
+  - /joint_states publisher (sensor_msgs/msg/JointState) with positions, velocities, and efforts
+  - /cmd_vel subscriber (geometry_msgs/msg/Twist) mapped to canonical REP-103 TwistCommand
+
+Designed to run inside Isaac Sim's Python process after `enable_extension("isaacsim.ros2.bridge")`
+has loaded system `rclpy`.
+"""
+
+import time
+from typing import Optional, Sequence
+
+import rclpy
+from geometry_msgs.msg import Twist
+from sensor_msgs.msg import JointState
+
+try:
+    from src.scripts.silver2_constants.twist_interface import TwistCommand
+except ModuleNotFoundError:
+    from twist_interface import TwistCommand
+
+
+class Silver2ROS2Bridge:
+    """Non-blocking ROS 2 node for /joint_states publishing and /cmd_vel Twist reception."""
+
+    def __init__(
+        self,
+        joint_names: Sequence[str],
+        node_name: str = "silver2_sim_bridge",
+        joint_states_topic: str = "/joint_states",
+        cmd_vel_topic: str = "/cmd_vel",
+        default_cmd: Optional[TwistCommand] = None,
+        cmd_timeout_s: Optional[float] = None,
+        qos_depth: int = 10,
+    ):
+        """
+        Args:
+            joint_names: Ordered list of joint names matching the state arrays passed to publish_joint_states.
+            node_name: ROS 2 node name.
+            joint_states_topic: Topic name for sensor_msgs/msg/JointState output.
+            cmd_vel_topic: Topic name for geometry_msgs/msg/Twist input.
+            default_cmd: Fallback TwistCommand used before any /cmd_vel message arrives.
+            cmd_timeout_s: Optional watchdog timeout in seconds. If set (e.g. 0.5) and no /cmd_vel
+                is received within that window after the first message, returns zero TwistCommand.
+                Leave as None to hold the last received command (convenient for `ros2 topic pub --once`).
+            qos_depth: QoS history depth for publisher and subscriber.
+        """
+        self._owns_rclpy = False
+        if not rclpy.ok():
+            rclpy.init()
+            self._owns_rclpy = True
+
+        self.joint_names = list(joint_names)
+        self.default_cmd = default_cmd if default_cmd is not None else TwistCommand(0.0, 0.0, 0.0)
+        self.cmd_timeout_s = cmd_timeout_s
+
+        self._latest_cmd: Optional[TwistCommand] = None
+        self._last_cmd_time: Optional[float] = None
+        self._closed = False
+
+        self.node = rclpy.create_node(node_name)
+        self._js_pub = self.node.create_publisher(JointState, joint_states_topic, qos_depth)
+        self._cmd_sub = self.node.create_subscription(
+            Twist, cmd_vel_topic, self._on_cmd_vel, qos_depth
+        )
+
+        # Pre-allocate reusable JointState message container
+        self._js_msg = JointState()
+        self._js_msg.name = self.joint_names
+
+        self.node.get_logger().info(
+            f"Initialized {node_name} | pub: {joint_states_topic} ({len(self.joint_names)} joints) "
+            f"| sub: {cmd_vel_topic} | timeout: {cmd_timeout_s}"
+        )
+
+    def _on_cmd_vel(self, msg: Twist) -> None:
+        self._latest_cmd = TwistCommand(
+            vx=float(msg.linear.x),
+            vy=float(msg.linear.y),
+            wz=float(msg.angular.z),
+        )
+        self._last_cmd_time = time.monotonic()
+
+    def spin_once(self) -> None:
+        """Processes pending ROS 2 callbacks without blocking the physics loop."""
+        if not self._closed and rclpy.ok():
+            rclpy.spin_once(self.node, timeout_sec=0.0)
+
+    def get_twist_command(self) -> TwistCommand:
+        """
+        Returns the active REP-103 TwistCommand:
+          - If no /cmd_vel has been received yet, returns `default_cmd`.
+          - If `cmd_timeout_s` is set and elapsed since the last message, returns zero TwistCommand.
+          - Otherwise returns the latest received /cmd_vel TwistCommand.
+        """
+        self.spin_once()
+
+        if self._latest_cmd is None:
+            return self.default_cmd
+
+        if self.cmd_timeout_s is not None and self._last_cmd_time is not None:
+            if (time.monotonic() - self._last_cmd_time) > self.cmd_timeout_s:
+                return TwistCommand(0.0, 0.0, 0.0)
+
+        return self._latest_cmd
+
+    @property
+    def has_received_cmd(self) -> bool:
+        return self._latest_cmd is not None
+
+    def publish_joint_states(
+        self,
+        positions: Sequence[float],
+        velocities: Sequence[float],
+        efforts: Optional[Sequence[float]] = None,
+    ) -> None:
+        """Publishes a sensor_msgs/msg/JointState message stamped with ROS clock time."""
+        if self._closed or not rclpy.ok():
+            return
+
+        self._js_msg.header.stamp = self.node.get_clock().now().to_msg()
+        self._js_msg.position = [float(x) for x in positions]
+        self._js_msg.velocity = [float(x) for x in velocities]
+        self._js_msg.effort = [float(x) for x in efforts] if efforts is not None else []
+        self._js_pub.publish(self._js_msg)
+
+    def close(self) -> None:
+        """Destroys the ROS 2 node and shuts down rclpy if owned by this instance."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.node.destroy_node()
+        finally:
+            if self._owns_rclpy and rclpy.ok():
+                rclpy.shutdown()

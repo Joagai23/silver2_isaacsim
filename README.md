@@ -21,8 +21,11 @@ This repository contains the USD robot models, GPU hydrodynamics kernels, locomo
 
 Unlike standard rigid-body simulations, SILVER2 uses a **vectorized NVIDIA Warp hydrodynamics engine** captured in a CUDA Graph. It evaluates Fossen's 6-DOF hydrodynamic forces and torques per link—including continuous sub-voxel buoyancy, hybrid quadratic/linear drag, lift, anisotropic added mass with Coriolis–centripetal (Munk) moments, and configurable **ocean currents**—enabling realistic underwater walking, lateral crabbing, parallel evolutionary gait optimization, and sim-to-real validation.
 
-![SILVER2 in Newton](media/SILVER2_Newton_Hero.png)
-*SILVER2 initialized in the Newton underwater simulation environment (`src/scenes/newton/silver2_scaffolding.usd`).*
+<div align="center">
+  <img src="media/SILVER2_Newton_Hero.png" width="600" alt="Newton Ocean Current Drift Test"/>
+
+  *SILVER2 initialized in the Newton underwater simulation environment (`src/scenes/newton/silver2_scaffolding.usd`).*
+</div>
 
 ---
 

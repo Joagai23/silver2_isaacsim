@@ -1,0 +1,4 @@
+importlib_resources==7.1.0
+isaacsim==6.1.0.0
+pytest==9.2.0
+zipp==4.1.0

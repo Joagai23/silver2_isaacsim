@@ -9,18 +9,18 @@ Designed to run inside Isaac Sim's Python process after `enable_extension("isaac
 has loaded system `rclpy`.
 """
 
+from pathlib import Path
 import time
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Union
 
 import rclpy
 from geometry_msgs.msg import Twist
+from rclpy.serialization import serialize_message
+import rosbag2_py
 from sensor_msgs.msg import JointState
+from rosgraph_msgs.msg import Clock
 
-try:
-    from src.scripts.silver2_constants.twist_interface import TwistCommand
-except ModuleNotFoundError:
-    from twist_interface import TwistCommand
-
+from src.scripts.silver2_constants.twist_interface import TwistCommand
 
 class Silver2ROS2Bridge:
     """Non-blocking ROS 2 node for /joint_states publishing and /cmd_vel Twist reception."""
@@ -34,6 +34,9 @@ class Silver2ROS2Bridge:
         default_cmd: Optional[TwistCommand] = None,
         cmd_timeout_s: Optional[float] = None,
         qos_depth: int = 10,
+        record_bag_dir: Optional[Union[str, Path]] = None,
+        bag_name: Optional[str] = None,
+        bag_storage_id: str = "mcap",
     ):
         """
         Args:
@@ -55,6 +58,11 @@ class Silver2ROS2Bridge:
         self.joint_names = list(joint_names)
         self.default_cmd = default_cmd if default_cmd is not None else TwistCommand(0.0, 0.0, 0.0)
         self.cmd_timeout_s = cmd_timeout_s
+        self.joint_states_topic = joint_states_topic
+        self.cmd_vel_topic = cmd_vel_topic
+        
+        self._bag_writer: Optional[rosbag2_py.SequentialWriter] = None
+        self.bag_uri: Optional[str] = None
 
         self._latest_cmd: Optional[TwistCommand] = None
         self._last_cmd_time: Optional[float] = None
@@ -65,8 +73,12 @@ class Silver2ROS2Bridge:
         self._cmd_sub = self.node.create_subscription(
             Twist, cmd_vel_topic, self._on_cmd_vel, qos_depth
         )
+        self._clock_pub = self.node.create_publisher(Clock, "/clock", qos_depth)
+        self._clock_msg = Clock()
 
-        # Pre-allocate reusable JointState message container
+        if record_bag_dir is not None:
+            self._init_bag_writer(Path(record_bag_dir), bag_name, bag_storage_id)
+
         self._js_msg = JointState()
         self._js_msg.name = self.joint_names
 
@@ -82,6 +94,40 @@ class Silver2ROS2Bridge:
             wz=float(msg.angular.z),
         )
         self._last_cmd_time = time.monotonic()
+
+        if self._bag_writer is not None and not self._closed:
+            stamp_ns = self.node.get_clock().now().nanoseconds
+            self._bag_writer.write(self.cmd_vel_topic, serialize_message(msg), stamp_ns)
+
+    def _init_bag_writer(self, bag_dir: Path, bag_name: Optional[str], storage_id: str) -> None:
+        bag_dir.mkdir(parents=True, exist_ok=True)
+        resolved_name = bag_name or f"silver2_sim_{time.strftime('%Y%m%d_%H%M%S')}"
+        self.bag_uri = str((bag_dir / resolved_name).resolve())
+
+        writer = rosbag2_py.SequentialWriter()
+        writer.open(
+            rosbag2_py.StorageOptions(uri=self.bag_uri, storage_id=storage_id),
+            rosbag2_py.ConverterOptions(
+                input_serialization_format="cdr",
+                output_serialization_format="cdr",
+            ),
+        )
+
+        for topic_name, msg_type in (
+            (self.joint_states_topic, "sensor_msgs/msg/JointState"),
+            (self.cmd_vel_topic, "geometry_msgs/msg/Twist"),
+        ):
+            meta_kwargs = {
+                "name": topic_name,
+                "type": msg_type,
+                "serialization_format": "cdr",
+            }
+            if hasattr(rosbag2_py.TopicMetadata, "id"):
+                meta_kwargs["id"] = 0
+            writer.create_topic(rosbag2_py.TopicMetadata(**meta_kwargs))
+
+        self._bag_writer = writer
+        self.node.get_logger().info(f"Recording ROS 2 bag ({storage_id}) to: {self.bag_uri}")
 
     def spin_once(self) -> None:
         """Processes pending ROS 2 callbacks without blocking the physics loop."""
@@ -106,6 +152,17 @@ class Silver2ROS2Bridge:
 
         return self._latest_cmd
 
+    def record_twist_command(self, cmd: TwistCommand) -> None:
+        """Manually logs a TwistCommand to /cmd_vel in the bag."""
+        if self._bag_writer is None or self._closed:
+            return
+        msg = Twist()
+        msg.linear.x = float(cmd.vx)
+        msg.linear.y = float(cmd.vy)
+        msg.angular.z = float(cmd.wz)
+        stamp_ns = self.node.get_clock().now().nanoseconds
+        self._bag_writer.write(self.cmd_vel_topic, serialize_message(msg), stamp_ns)
+
     @property
     def has_received_cmd(self) -> bool:
         return self._latest_cmd is not None
@@ -120,18 +177,40 @@ class Silver2ROS2Bridge:
         if self._closed or not rclpy.ok():
             return
 
+        now = self.node.get_clock().now()
         self._js_msg.header.stamp = self.node.get_clock().now().to_msg()
         self._js_msg.position = [float(x) for x in positions]
         self._js_msg.velocity = [float(x) for x in velocities]
         self._js_msg.effort = [float(x) for x in efforts] if efforts is not None else []
         self._js_pub.publish(self._js_msg)
 
+        if self._bag_writer is not None:
+            self._bag_writer.write(
+                self.joint_states_topic,
+                serialize_message(self._js_msg),
+                now.nanoseconds,
+            )
+
+    def publish_clock(self, sim_time_s: float) -> None:
+        """Publishes simulated physics time on /clock for use_sim_time=True subscribers."""
+        if self._closed or not rclpy.ok():
+            return
+        total_ns = int(round(max(0.0, sim_time_s) * 1_000_000_000))
+        sec, nanosec = divmod(total_ns, 1_000_000_000)
+        self._clock_msg.clock.sec = sec
+        self._clock_msg.clock.nanosec = nanosec
+        self._clock_pub.publish(self._clock_msg)
+
     def close(self) -> None:
-        """Destroys the ROS 2 node and shuts down rclpy if owned by this instance."""
+        """Flushes any active rosbag2 writer, destroys the ROS 2 node, and shuts down rclpy."""
         if self._closed:
             return
         self._closed = True
         try:
+            if self._bag_writer is not None:
+                if hasattr(self._bag_writer, "close"):
+                    self._bag_writer.close()
+                self._bag_writer = None
             self.node.destroy_node()
         finally:
             if self._owns_rclpy and rclpy.ok():

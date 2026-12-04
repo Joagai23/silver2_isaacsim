@@ -4,6 +4,7 @@ Unified SILVER2 hydrodynamics simulation runner (CPG & ODG).
 
 import sys
 from pathlib import Path
+import time
 
 # Simulation & Controller Configuration
 RENDER_SIMULATION = True
@@ -32,8 +33,10 @@ ENABLE_ROS2_BRIDGE = True
 ROS2_JOINT_STATES_TOPIC = "/joint_states"
 ROS2_CMD_VEL_TOPIC = "/cmd_vel"
 ROS2_CMD_TIMEOUT_S = None  # Set e.g. 0.5 for live teleop watchdog; None holds last --once cmd
+RECORD_SIM_BAG = False
+BAG_STORAGE_ID = "mcap"
 
-TEST_DURATION_S = 120.0
+TEST_DURATION_S = 20.0
 NUM_SIM_STEPS = int(round(TEST_DURATION_S / SIM_DT))
 MAX_PHYS_ACCEL = 20.0
 RAMP_STEPS = 210
@@ -76,6 +79,7 @@ from telemetry import BenchmarkTelemetry
 
 USD_PATH = PROJECT_ROOT / "src/scenes/newton/silver2_scaffolding.usd"
 JSON_CONFIG_PATH = PROJECT_ROOT / "src/scripts/hydrodynamics/silver_hydro_config.json"
+SIM_BAG_OUTPUT_DIR = PROJECT_ROOT / "bags" / "sim"
 ROBOT_WEIGHT = SILVER2_TOTAL_MASS * 9.81
 DEFAULT_TWIST_CMD = TwistCommand(vx=0.000, vy=0.000, wz=0.000)
 
@@ -119,6 +123,9 @@ def main() -> None:
                 cmd_vel_topic=ROS2_CMD_VEL_TOPIC,
                 default_cmd=DEFAULT_TWIST_CMD,
                 cmd_timeout_s=ROS2_CMD_TIMEOUT_S,
+                record_bag_dir=SIM_BAG_OUTPUT_DIR if RECORD_SIM_BAG else None,
+                bag_name=f"silver2_{CONTROLLER_TYPE.lower()}_{time.strftime('%Y%m%d_%H%M%S')}",
+                bag_storage_id=BAG_STORAGE_ID,
             )
 
         settled_pos, settled_rot = env.settle(
@@ -141,6 +148,9 @@ def main() -> None:
         accumulated_forces = torch.zeros((6, 3), device=DEVICE)
         filtered_forces = torch.zeros((6, 3), device=DEVICE)
 
+        if ros_bridge is not None and not ros_bridge.has_received_cmd:
+            ros_bridge.record_twist_command(DEFAULT_TWIST_CMD)
+
         print(f"[INFO] Running {NUM_SIM_STEPS} active steps ({controller.summary_header()})...")
         for step in range(NUM_SIM_STEPS):
             # Decimated Control Step
@@ -148,6 +158,7 @@ def main() -> None:
                 ramp = min(1.0, (step + 1) / float(RAMP_STEPS))
 
                 if ros_bridge is not None:
+                    ros_bridge.publish_clock(step * SIM_DT)
                     active_cmd = ros_bridge.get_twist_command()
 
                 if SETTLE_IN_STILL_WATER and RAMP_OCEAN_CURRENT:

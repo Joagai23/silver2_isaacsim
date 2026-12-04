@@ -1,0 +1,38 @@
+# Timed planar REP-103 Twist experiment for SILVER2
+# Each segment accepts `duration_s` (seconds) or `duration_ms` (milliseconds).
+
+topic: /cmd_vel
+publish_hz: 10.0
+loop: false
+stop_at_end: true
+
+segments:
+  - name: Forward cruise
+    vx: 0.20
+    vy: 0.00
+    wz: 0.00
+    duration_s: 4.0
+
+  - name: Station hold
+    vx: 0.00
+    vy: 0.00
+    wz: 0.00
+    duration_s: 2
+
+  - name: Lateral crab right
+    vx: 0.00
+    vy: -0.20
+    wz: 0.00
+    duration_s: 4.0
+
+  - name: Diagonal crab forward-left
+    vx: 0.14
+    vy: 0.14
+    wz: 0.00
+    duration_s: 4.0
+
+  - name: Rotate CCW in place
+    vx: 0.00
+    vy: 0.00
+    wz: 0.35
+    duration_s: 3.0

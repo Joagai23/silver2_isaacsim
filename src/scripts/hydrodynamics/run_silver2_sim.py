@@ -53,6 +53,7 @@ for _ext in (
     "isaacsim.physics.newton",
     "isaacsim.physics.newton.tensors",
     "isaacsim.ros2.bridge",
+    "isaacsim.sensors.experimental.physics"
 ):
     enable_extension(_ext)
 simulation_app.update()
@@ -60,6 +61,7 @@ simulation_app.update()
 # Path Setup & Refactored Module Imports
 import torch
 import warp as wp
+import numpy as np
 
 wp.init()
 torch.set_default_device(DEVICE)
@@ -70,6 +72,7 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_PATH.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from isaacsim.sensors.experimental.physics import IMU, IMUSensor
 from controller_adapters import build_controller
 from ros2_sim_bridge import Silver2ROS2Bridge
 from sim_env import Silver2SimEnv
@@ -96,6 +99,17 @@ def main() -> None:
             ocean_current=OCEAN_CURRENT_OVERRIDE,
             max_phys_accel=MAX_PHYS_ACCEL,
             device=DEVICE,
+        )
+
+        imu_sensor = IMUSensor(
+            IMU(
+                "/World/SILVER2/Body/Imu",
+                translations=np.array([[0.0, 0.0, 0.0]]),
+                orientations=np.array([[1.0, 0.0, 0.0, 0.0]]),
+                linear_acceleration_filter_size=5,
+                angular_velocity_filter_size=5,
+                orientation_filter_size=1,
+            )
         )
 
         twist_mapper = TwistMapper(
@@ -148,8 +162,13 @@ def main() -> None:
         accumulated_forces = torch.zeros((6, 3), device=DEVICE)
         filtered_forces = torch.zeros((6, 3), device=DEVICE)
 
-        if ros_bridge is not None and not ros_bridge.has_received_cmd:
-            ros_bridge.record_twist_command(DEFAULT_TWIST_CMD)
+        if ros_bridge is not None:
+            if not ros_bridge.has_received_cmd:
+                ros_bridge.record_twist_command(DEFAULT_TWIST_CMD)
+
+            settle_imu = imu_sensor.get_data()
+            yaw_bias = ros_bridge.tare_yaw_from_quaternion(settle_imu["orientation"])
+            print(f"[INFO] Tared IMU yaw offset: {yaw_bias:+.4f} rad", flush=True)
 
         print(f"[INFO] Running {NUM_SIM_STEPS} active steps ({controller.summary_header()})...")
         for step in range(NUM_SIM_STEPS):
@@ -160,6 +179,12 @@ def main() -> None:
                 if ros_bridge is not None:
                     ros_bridge.publish_clock(step * SIM_DT)
                     active_cmd = ros_bridge.get_twist_command()
+                    imu_frame = imu_sensor.get_data()
+                    ros_bridge.publish_imu(
+                        orientation_wxyz=imu_frame["orientation"],
+                        angular_velocity=imu_frame["angular_velocity"],
+                        linear_acceleration=imu_frame["linear_acceleration"],
+                    )
 
                 if SETTLE_IN_STILL_WATER and RAMP_OCEAN_CURRENT:
                     env.set_ocean_current_scale(ramp)

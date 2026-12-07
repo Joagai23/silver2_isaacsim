@@ -14,11 +14,14 @@ import time
 from typing import Optional, Sequence, Union
 
 import rclpy
+import math
+import rosbag2_py
+
 from geometry_msgs.msg import Twist
 from rclpy.serialization import serialize_message
-import rosbag2_py
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import JointState, Imu
 from rosgraph_msgs.msg import Clock
+from std_msgs.msg import Float64
 
 from src.scripts.silver2_constants.twist_interface import TwistCommand
 
@@ -31,6 +34,8 @@ class Silver2ROS2Bridge:
         node_name: str = "silver2_sim_bridge",
         joint_states_topic: str = "/joint_states",
         cmd_vel_topic: str = "/cmd_vel",
+        imu_topic:str = "/imu/data",
+        yaw_topic:str = "/imu/yaw",
         default_cmd: Optional[TwistCommand] = None,
         cmd_timeout_s: Optional[float] = None,
         qos_depth: int = 10,
@@ -58,8 +63,11 @@ class Silver2ROS2Bridge:
         self.joint_names = list(joint_names)
         self.default_cmd = default_cmd if default_cmd is not None else TwistCommand(0.0, 0.0, 0.0)
         self.cmd_timeout_s = cmd_timeout_s
+
         self.joint_states_topic = joint_states_topic
         self.cmd_vel_topic = cmd_vel_topic
+        self.imu_topic = imu_topic
+        self.yaw_topic = yaw_topic
         
         self._bag_writer: Optional[rosbag2_py.SequentialWriter] = None
         self.bag_uri: Optional[str] = None
@@ -75,6 +83,8 @@ class Silver2ROS2Bridge:
         )
         self._clock_pub = self.node.create_publisher(Clock, "/clock", qos_depth)
         self._clock_msg = Clock()
+        self._imu_pub = self.node.create_publisher(Imu, self.imu_topic, qos_depth)
+        self._yaw_pub = self.node.create_publisher(Float64, self.yaw_topic, qos_depth)
 
         if record_bag_dir is not None:
             self._init_bag_writer(Path(record_bag_dir), bag_name, bag_storage_id)
@@ -82,9 +92,17 @@ class Silver2ROS2Bridge:
         self._js_msg = JointState()
         self._js_msg.name = self.joint_names
 
+        self._imu_msg = Imu()
+        self._imu_msg.header.frame_id = "base_link"
+        self._yaw_msg = Float64()
+        self._yaw_filter_alpha = 0.25
+        self._filtered_world_yaw: Optional[float] = None
+        self._yaw_zero_offset: float = 0.0
+        self._last_sim_time_s: float = 0.0
+
         self.node.get_logger().info(
             f"Initialized {node_name} | pub: {joint_states_topic} ({len(self.joint_names)} joints) "
-            f"| sub: {cmd_vel_topic} | timeout: {cmd_timeout_s}"
+            f"| sub: {cmd_vel_topic} | imu: {imu_topic} | timeout: {cmd_timeout_s}"
         )
 
     def _on_cmd_vel(self, msg: Twist) -> None:
@@ -116,6 +134,7 @@ class Silver2ROS2Bridge:
         for topic_name, msg_type in (
             (self.joint_states_topic, "sensor_msgs/msg/JointState"),
             (self.cmd_vel_topic, "geometry_msgs/msg/Twist"),
+            (self.imu_topic, "sensor_msgs/msg/Imu")
         ):
             meta_kwargs = {
                 "name": topic_name,
@@ -167,6 +186,10 @@ class Silver2ROS2Bridge:
     def has_received_cmd(self) -> bool:
         return self._latest_cmd is not None
 
+    @staticmethod
+    def _wrap_angle(rad: float) -> float:
+        return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
     def publish_joint_states(
         self,
         positions: Sequence[float],
@@ -192,14 +215,70 @@ class Silver2ROS2Bridge:
             )
 
     def publish_clock(self, sim_time_s: float) -> None:
-        """Publishes simulated physics time on /clock for use_sim_time=True subscribers."""
+        """Publishes simulated physics time on /clock and caches it for sensor stamps."""        
         if self._closed or not rclpy.ok():
             return
-        total_ns = int(round(max(0.0, sim_time_s) * 1_000_000_000))
+        self._last_sim_time_s = max(0.0, float(sim_time_s))
+        total_ns = int(round(self._last_sim_time_s * 1_000_000_000))
         sec, nanosec = divmod(total_ns, 1_000_000_000)
         self._clock_msg.clock.sec = sec
         self._clock_msg.clock.nanosec = nanosec
         self._clock_pub.publish(self._clock_msg)
+
+    def tare_yaw_from_quaternion(self, orientation_wxyz: Sequence[float]) -> float:
+        """Seeds the yaw filter and zeroes /imu/yaw to the given settled orientation."""
+        w, x, y, z = (float(v) for v in orientation_wxyz)
+        raw_world_yaw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+        self._filtered_world_yaw = raw_world_yaw
+        self._yaw_zero_offset = raw_world_yaw
+        return self._yaw_zero_offset
+
+    def publish_imu(
+            self,
+            orientation_wxyz: Sequence[float],
+            angular_velocity: Sequence[float],
+            linear_acceleration: Sequence[float],
+    ) -> None:
+        """Publishes /imu/data and zero-referenced filtered yaw on /imu/yaw."""
+        if self._closed or not rclpy.ok():
+            return
+
+        w, x, y, z = (float(v) for v in orientation_wxyz)
+        self._imu_msg.header.stamp = self._clock_msg.clock
+        self._imu_msg.orientation.x = x
+        self._imu_msg.orientation.y = y
+        self._imu_msg.orientation.z = z
+        self._imu_msg.orientation.w = w
+
+        self._imu_msg.angular_velocity.x = float(angular_velocity[0])
+        self._imu_msg.angular_velocity.y = float(angular_velocity[1])
+        self._imu_msg.angular_velocity.z = float(angular_velocity[2])
+
+        self._imu_msg.linear_acceleration.x = float(linear_acceleration[0])
+        self._imu_msg.linear_acceleration.y = float(linear_acceleration[1])
+        self._imu_msg.linear_acceleration.z = float(linear_acceleration[2])
+        self._imu_pub.publish(self._imu_msg)
+
+        raw_world_yaw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+        if self._filtered_world_yaw is None:
+            self._filtered_world_yaw = raw_world_yaw
+        else:
+            err = self._wrap_angle(raw_world_yaw - self._filtered_world_yaw)
+            self._filtered_world_yaw = self._wrap_angle(
+                self._filtered_world_yaw + self._yaw_filter_alpha * err
+            )
+
+        rel_yaw = self._wrap_angle(self._filtered_world_yaw - self._yaw_zero_offset)
+        self._yaw_msg.data = rel_yaw
+        self._yaw_pub.publish(self._yaw_msg)
+
+        if self._bag_writer is not None:
+            stamp_ns = int(round(self._last_sim_time_s * 1_000_000_000))
+            self._bag_writer.write(
+                self.imu_topic,
+                serialize_message(self._imu_msg),
+                stamp_ns,
+            )
 
     def close(self) -> None:
         """Flushes any active rosbag2 writer, destroys the ROS 2 node, and shuts down rclpy."""

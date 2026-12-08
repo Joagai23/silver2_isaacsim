@@ -214,7 +214,9 @@ class Silver2SimEnv:
             ocean_current=ocean_current,
         )
         self.active_ocean_current = self.hydro.get_ocean_current()[0].clone()
-        self.ocean_current_xyz = self.active_ocean_current.detach().cpu().tolist()
+        self.ocean_current_xyz: Tuple[float, float, float] = tuple(
+            float(v) for v in self.active_ocean_current.detach().cpu().tolist()
+        )
         cx, cy, cz = self.ocean_current_xyz
         print(
             f"[INFO] HydrodynamicsBehavior (Warp GPU) initialized for {len(link_paths)} SILVER2 links "
@@ -291,7 +293,7 @@ class Silver2SimEnv:
         self.robot_view.set_joint_velocities(torch.zeros_like(self.standing_targets_newton))
 
     def set_ocean_current_scale(self, scale: float) -> None:
-        """Scales the active ocean current vector (e.g. for startup ramping)."""
+        """Scales the active ocean current vector."""
         self.hydro.set_ocean_current(self.active_ocean_current * float(scale))
 
     def step_hydrodynamics(self) -> bool:
@@ -422,6 +424,15 @@ class Silver2SimEnv:
             self.hydro.set_ocean_current(self.active_ocean_current)
 
         return settled_pos, settled_rot
+
+    def set_ocean_current(self, current_xyz: Sequence[float]) -> None:
+        """Updates the active world-frame ocean current vector (m/s) in real simulation time."""
+        new_vec = (float(current_xyz[0]), float(current_xyz[1]), float(current_xyz[2]))
+        if new_vec == self.ocean_current_xyz:
+            return
+        self.ocean_current_xyz = new_vec
+        self.active_ocean_current = torch.tensor(new_vec, dtype=torch.float32, device=self.device)
+        self.hydro.set_ocean_current(new_vec)
 
     def close(self) -> None:
         """Stops the Isaac Sim world cleanly."""

@@ -11,13 +11,13 @@ has loaded system `rclpy`.
 
 from pathlib import Path
 import time
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence, Union, Tuple
 
 import rclpy
 import math
 import rosbag2_py
 
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import Twist, Vector3
 from rclpy.serialization import serialize_message
 from sensor_msgs.msg import JointState, Imu
 from rosgraph_msgs.msg import Clock
@@ -32,23 +32,18 @@ class Silver2ROS2Bridge:
         self,
         joint_names: Sequence[str],
         node_name: str = "silver2_sim_bridge",
-        joint_states_topic: str = "/joint_states",
-        cmd_vel_topic: str = "/cmd_vel",
-        imu_topic:str = "/imu/data",
-        yaw_topic:str = "/imu/yaw",
         default_cmd: Optional[TwistCommand] = None,
         cmd_timeout_s: Optional[float] = None,
         qos_depth: int = 10,
         record_bag_dir: Optional[Union[str, Path]] = None,
         bag_name: Optional[str] = None,
         bag_storage_id: str = "mcap",
+        default_ocean_current: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     ):
         """
         Args:
             joint_names: Ordered list of joint names matching the state arrays passed to publish_joint_states.
             node_name: ROS 2 node name.
-            joint_states_topic: Topic name for sensor_msgs/msg/JointState output.
-            cmd_vel_topic: Topic name for geometry_msgs/msg/Twist input.
             default_cmd: Fallback TwistCommand used before any /cmd_vel message arrives.
             cmd_timeout_s: Optional watchdog timeout in seconds. If set (e.g. 0.5) and no /cmd_vel
                 is received within that window after the first message, returns zero TwistCommand.
@@ -64,10 +59,11 @@ class Silver2ROS2Bridge:
         self.default_cmd = default_cmd if default_cmd is not None else TwistCommand(0.0, 0.0, 0.0)
         self.cmd_timeout_s = cmd_timeout_s
 
-        self.joint_states_topic = joint_states_topic
-        self.cmd_vel_topic = cmd_vel_topic
-        self.imu_topic = imu_topic
-        self.yaw_topic = yaw_topic
+        self.joint_states_topic = "/joint_states"
+        self.cmd_vel_topic = "/cmd_vel"
+        self.imu_topic = "/imu/data"
+        self.yaw_topic = "/imu/yaw"
+        self.ocean_current_topic = "/ocean_current"
         
         self._bag_writer: Optional[rosbag2_py.SequentialWriter] = None
         self.bag_uri: Optional[str] = None
@@ -76,15 +72,21 @@ class Silver2ROS2Bridge:
         self._last_cmd_time: Optional[float] = None
         self._closed = False
 
+        self.default_ocean_current = tuple(float(v) for v in default_ocean_current)
+        self._latest_ocean_current: Optional[Tuple[float, float, float]] = None
+
         self.node = rclpy.create_node(node_name)
-        self._js_pub = self.node.create_publisher(JointState, joint_states_topic, qos_depth)
+        self._js_pub = self.node.create_publisher(JointState, self.joint_states_topic, qos_depth)
         self._cmd_sub = self.node.create_subscription(
-            Twist, cmd_vel_topic, self._on_cmd_vel, qos_depth
+            Twist, self.cmd_vel_topic, self._on_cmd_vel, qos_depth
         )
         self._clock_pub = self.node.create_publisher(Clock, "/clock", qos_depth)
         self._clock_msg = Clock()
         self._imu_pub = self.node.create_publisher(Imu, self.imu_topic, qos_depth)
         self._yaw_pub = self.node.create_publisher(Float64, self.yaw_topic, qos_depth)
+        self._current_sub = self.node.create_subscription(
+            Vector3, self.ocean_current_topic, self._on_ocean_current, qos_depth
+        )
 
         if record_bag_dir is not None:
             self._init_bag_writer(Path(record_bag_dir), bag_name, bag_storage_id)
@@ -99,10 +101,12 @@ class Silver2ROS2Bridge:
         self._filtered_world_yaw: Optional[float] = None
         self._yaw_zero_offset: float = 0.0
         self._last_sim_time_s: float = 0.0
+        default_ocean_current: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
         self.node.get_logger().info(
-            f"Initialized {node_name} | pub: {joint_states_topic} ({len(self.joint_names)} joints) "
-            f"| sub: {cmd_vel_topic} | imu: {imu_topic} | timeout: {cmd_timeout_s}"
+            f"Initialized {node_name} | pub: {self.joint_states_topic} ({len(self.joint_names)} joints) "
+            f"| sub: {self.cmd_vel_topic} | timeout: {cmd_timeout_s} | imu: {self.imu_topic} "
+            f"| ocean current: {self.ocean_current_topic} "
         )
 
     def _on_cmd_vel(self, msg: Twist) -> None:
@@ -115,7 +119,7 @@ class Silver2ROS2Bridge:
 
         if self._bag_writer is not None and not self._closed:
             stamp_ns = self.node.get_clock().now().nanoseconds
-            self._bag_writer.write(self.cmd_vel_topic, serialize_message(msg), stamp_ns)
+            self._bag_writer.write(self.cmd_vel_topic, serialize_message(msg), self._sim_stamp_ns())
 
     def _init_bag_writer(self, bag_dir: Path, bag_name: Optional[str], storage_id: str) -> None:
         bag_dir.mkdir(parents=True, exist_ok=True)
@@ -134,7 +138,8 @@ class Silver2ROS2Bridge:
         for topic_name, msg_type in (
             (self.joint_states_topic, "sensor_msgs/msg/JointState"),
             (self.cmd_vel_topic, "geometry_msgs/msg/Twist"),
-            (self.imu_topic, "sensor_msgs/msg/Imu")
+            (self.imu_topic, "sensor_msgs/msg/Imu"),
+            (self.ocean_current_topic, "geometry_msgs/msg/Vector3"),
         ):
             meta_kwargs = {
                 "name": topic_name,
@@ -180,15 +185,22 @@ class Silver2ROS2Bridge:
         msg.linear.y = float(cmd.vy)
         msg.angular.z = float(cmd.wz)
         stamp_ns = self.node.get_clock().now().nanoseconds
-        self._bag_writer.write(self.cmd_vel_topic, serialize_message(msg), stamp_ns)
+        self._bag_writer.write(self.cmd_vel_topic, serialize_message(msg), self._sim_stamp_ns())
 
     @property
     def has_received_cmd(self) -> bool:
         return self._latest_cmd is not None
 
+    @property
+    def has_received_ocean_current(self) -> bool:
+        return self._latest_ocean_current is not None
+
     @staticmethod
     def _wrap_angle(rad: float) -> float:
         return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+    def _sim_stamp_ns(self) -> int:
+        return int(round(self._last_sim_time_s * 1_000_000_000))
 
     def publish_joint_states(
         self,
@@ -200,8 +212,7 @@ class Silver2ROS2Bridge:
         if self._closed or not rclpy.ok():
             return
 
-        now = self.node.get_clock().now()
-        self._js_msg.header.stamp = self.node.get_clock().now().to_msg()
+        self._js_msg.header.stamp = self._clock_msg.clock
         self._js_msg.position = [float(x) for x in positions]
         self._js_msg.velocity = [float(x) for x in velocities]
         self._js_msg.effort = [float(x) for x in efforts] if efforts is not None else []
@@ -211,7 +222,7 @@ class Silver2ROS2Bridge:
             self._bag_writer.write(
                 self.joint_states_topic,
                 serialize_message(self._js_msg),
-                now.nanoseconds,
+                self._sim_stamp_ns(),
             )
 
     def publish_clock(self, sim_time_s: float) -> None:
@@ -279,6 +290,35 @@ class Silver2ROS2Bridge:
                 serialize_message(self._imu_msg),
                 stamp_ns,
             )
+
+    def _on_ocean_current(self, msg: Vector3) -> None:
+        self._latest_ocean_current = (float(msg.x), float(msg.y), float(msg.z))
+        if self._bag_writer is not None and not self._closed:
+            stamp_ns = int(round(self._last_sim_time_s * 1_000_000_000))
+            self._bag_writer.write(
+                self.ocean_current_topic, serialize_message(msg), stamp_ns
+            )
+
+    def get_ocean_current(self) -> Tuple[float, float, float]:
+        """Returns the latest /ocean_current (vx, vy, vz) in m/s, or default_ocean_current."""
+        self.spin_once()
+        if self._latest_ocean_current is None:
+            return self.default_ocean_current
+        return self._latest_ocean_current
+
+    def record_ocean_current(self, current_xyz: Sequence[float]) -> None:
+        """Manually logs an initial/default ocean current Vector3 to the MCAP bag."""
+        if self._bag_writer is None or self._closed:
+            return
+        msg = Vector3(
+            x=float(current_xyz[0]),
+            y=float(current_xyz[1]),
+            z=float(current_xyz[2]),
+        )
+        stamp_ns = int(round(self._last_sim_time_s * 1_000_000_000))
+        self._bag_writer.write(
+            self.ocean_current_topic, serialize_message(msg), stamp_ns
+        ) 
 
     def close(self) -> None:
         """Flushes any active rosbag2 writer, destroys the ROS 2 node, and shuts down rclpy."""

@@ -30,8 +30,6 @@ SETTLE_DURATION_S = 2.0
 
 # ROS 2 Bridge Configuration
 ENABLE_ROS2_BRIDGE = True
-ROS2_JOINT_STATES_TOPIC = "/joint_states"
-ROS2_CMD_VEL_TOPIC = "/cmd_vel"
 ROS2_CMD_TIMEOUT_S = None  # Set e.g. 0.5 for live teleop watchdog; None holds last --once cmd
 RECORD_SIM_BAG = False
 BAG_STORAGE_ID = "mcap"
@@ -131,16 +129,15 @@ def main() -> None:
 
         if ENABLE_ROS2_BRIDGE:
             ros_bridge = Silver2ROS2Bridge(
-                joint_names=env.dof_names,
-                node_name=f"silver2_{CONTROLLER_TYPE.lower()}_sim_bridge",
-                joint_states_topic=ROS2_JOINT_STATES_TOPIC,
-                cmd_vel_topic=ROS2_CMD_VEL_TOPIC,
-                default_cmd=DEFAULT_TWIST_CMD,
-                cmd_timeout_s=ROS2_CMD_TIMEOUT_S,
-                record_bag_dir=SIM_BAG_OUTPUT_DIR if RECORD_SIM_BAG else None,
-                bag_name=f"silver2_{CONTROLLER_TYPE.lower()}_{time.strftime('%Y%m%d_%H%M%S')}",
-                bag_storage_id=BAG_STORAGE_ID,
-            )
+              joint_names=env.dof_names,
+              node_name=f"silver2_{CONTROLLER_TYPE.lower()}_sim_bridge",
+              default_cmd=DEFAULT_TWIST_CMD,
+              cmd_timeout_s=ROS2_CMD_TIMEOUT_S,
+              record_bag_dir=SIM_BAG_OUTPUT_DIR if RECORD_SIM_BAG else None,
+              bag_name=f"silver2_{CONTROLLER_TYPE.lower()}_{time.strftime('%Y%m%d_%H%M%S')}",
+              bag_storage_id=BAG_STORAGE_ID,
+              default_ocean_current=env.ocean_current_xyz,
+          )
 
         settled_pos, settled_rot = env.settle(
             duration_s=SETTLE_DURATION_S,
@@ -166,6 +163,9 @@ def main() -> None:
             if not ros_bridge.has_received_cmd:
                 ros_bridge.record_twist_command(DEFAULT_TWIST_CMD)
 
+            if not ros_bridge.has_received_ocean_current:
+                ros_bridge.record_ocean_current(env.ocean_current_xyz)
+
             settle_imu = imu_sensor.get_data()
             yaw_bias = ros_bridge.tare_yaw_from_quaternion(settle_imu["orientation"])
             print(f"[INFO] Tared IMU yaw offset: {yaw_bias:+.4f} rad", flush=True)
@@ -185,6 +185,7 @@ def main() -> None:
                         angular_velocity=imu_frame["angular_velocity"],
                         linear_acceleration=imu_frame["linear_acceleration"],
                     )
+                    env.set_ocean_current(ros_bridge.get_ocean_current())
 
                 if SETTLE_IN_STILL_WATER and RAMP_OCEAN_CURRENT:
                     env.set_ocean_current_scale(ramp)

@@ -2,6 +2,7 @@
 /venv
 /env_isaacsim
 __pycache__
+*.py[cod]
 /data
 runs/
 bags/

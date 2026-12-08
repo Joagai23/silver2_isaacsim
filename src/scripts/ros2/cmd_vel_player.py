@@ -23,8 +23,7 @@ PROJECT_ROOT = next(
     (p for p in SCRIPT_PATH.parents if (p / "src").is_dir()),
     Path.cwd(),
 )
-DEFAULT_EXPERIMENTS_DIR = PROJECT_ROOT / "src" / "experiments"
-
+DEFAULT_EXPERIMENTS_DIR = PROJECT_ROOT / "src" / "experiments" / "trajectories"
 
 @dataclass(frozen=True)
 class TrajectorySegment:

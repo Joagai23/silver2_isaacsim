@@ -31,10 +31,10 @@ SETTLE_DURATION_S = 2.0
 # ROS 2 Bridge Configuration
 ENABLE_ROS2_BRIDGE = True
 ROS2_CMD_TIMEOUT_S = None  # Set e.g. 0.5 for live teleop watchdog; None holds last --once cmd
-RECORD_SIM_BAG = False
+RECORD_SIM_BAG = True
 BAG_STORAGE_ID = "mcap"
 
-TEST_DURATION_S = 20.0
+TEST_DURATION_S = 65.0
 NUM_SIM_STEPS = int(round(TEST_DURATION_S / SIM_DT))
 MAX_PHYS_ACCEL = 20.0
 RAMP_STEPS = 210
@@ -72,7 +72,7 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_PATH.parent)):
 
 from isaacsim.sensors.experimental.physics import IMU, IMUSensor
 from controller_adapters import build_controller
-from ros2_sim_bridge import Silver2ROS2Bridge
+from src.scripts.ros2.ros2_sim_bridge import Silver2ROS2Bridge
 from sim_env import Silver2SimEnv
 from src.scripts.silver2_constants.isaac_constants import SILVER2_TOTAL_MASS
 from src.scripts.silver2_constants.twist_interface import TwistCommand, TwistMapper

@@ -4,6 +4,7 @@ Unified locomotion controller adapters for SILVER2 (CPG and ODG).
 
 from abc import ABC, abstractmethod
 from typing import Dict, Optional
+from proprioceptive_state import ProprioceptiveState
 
 import torch
 import warp as wp
@@ -37,21 +38,10 @@ class BaseLocomotionAdapter(ABC):
         self,
         cmd: TwistCommand,
         ramp: float,
-        contact_forces: torch.Tensor,
+        proprio: ProprioceptiveState,
         step_idx: int,
     ) -> torch.Tensor:
-        """
-        Computes joint position targets for the current decimated control step.
-
-        Args:
-            cmd: Canonical REP-103 planar velocity command (vx, vy, wz).
-            ramp: Startup ramp scalar in [0, 1].
-            contact_forces: Filtered canonical foot contact forces of shape (6, 3).
-            step_idx: Current simulation substep index.
-
-        Returns:
-            Joint position targets tensor of shape (1, 18) in Newton DOF order.
-        """
+        """Computes joint position targets (1, 18) in Newton DOF order from proprioceptive state."""
 
     @abstractmethod
     def summary_header(self) -> str:
@@ -98,15 +88,17 @@ class CPGAdapter(BaseLocomotionAdapter):
         # Compute empirical foot baseline directly from standing joint configuration
         self.calibrated_feet_body = self.cpg.compute_default_feet_body(SILVER2_STANDING_ANGLES_DEG)
 
+    def reset(self) -> None:
+        self.cpg.set_gait(self.gait, reset_state=True)
+
     def step(
         self,
         cmd: TwistCommand,
         ramp: float,
-        contact_forces: torch.Tensor,
+        proprio: ProprioceptiveState,
         step_idx: int,
     ) -> torch.Tensor:
         cpg_cmd = self.mapper.to_cpg(cmd, ramp=ramp)
-        contact_forces_wp = wp.from_torch(contact_forces.contiguous(), dtype=wp.vec3)
 
         warp_targets = self.cpg.compute_joint_targets(
             default_feet_pos_body=self.calibrated_feet_body,
@@ -116,7 +108,7 @@ class CPGAdapter(BaseLocomotionAdapter):
             yaw_rate=cpg_cmd.yaw_rate,
             yaw_gain=cpg_cmd.yaw_gain,
             ramp=cpg_cmd.ramp_scale,
-            contact_forces=contact_forces_wp,
+            contact_forces=None,
         )
 
         torch_targets = wp.to_torch(warp_targets).reshape(-1)
@@ -176,7 +168,7 @@ class ODGAdapter(BaseLocomotionAdapter):
         self,
         cmd: TwistCommand,
         ramp: float,
-        contact_forces: torch.Tensor,
+        propio: ProprioceptiveState,
         step_idx: int,
     ) -> torch.Tensor:
         odg_cmd = self.mapper.to_odg(cmd, ramp=ramp)

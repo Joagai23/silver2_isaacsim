@@ -101,7 +101,6 @@ class Silver2ROS2Bridge:
         self._filtered_world_yaw: Optional[float] = None
         self._yaw_zero_offset: float = 0.0
         self._last_sim_time_s: float = 0.0
-        default_ocean_current: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
         self.node.get_logger().info(
             f"Initialized {node_name} | pub: {self.joint_states_topic} ({len(self.joint_names)} joints) "
@@ -118,7 +117,6 @@ class Silver2ROS2Bridge:
         self._last_cmd_time = time.monotonic()
 
         if self._bag_writer is not None and not self._closed:
-            stamp_ns = self.node.get_clock().now().nanoseconds
             self._bag_writer.write(self.cmd_vel_topic, serialize_message(msg), self._sim_stamp_ns())
 
     def _init_bag_writer(self, bag_dir: Path, bag_name: Optional[str], storage_id: str) -> None:
@@ -184,7 +182,6 @@ class Silver2ROS2Bridge:
         msg.linear.x = float(cmd.vx)
         msg.linear.y = float(cmd.vy)
         msg.angular.z = float(cmd.wz)
-        stamp_ns = self.node.get_clock().now().nanoseconds
         self._bag_writer.write(self.cmd_vel_topic, serialize_message(msg), self._sim_stamp_ns())
 
     @property
@@ -249,6 +246,8 @@ class Silver2ROS2Bridge:
             orientation_wxyz: Sequence[float],
             angular_velocity: Sequence[float],
             linear_acceleration: Sequence[float],
+            gyro_cov_diag: Optional[Sequence[float]] = None,
+            accel_cov_diag: Optional[Sequence[float]] = None,
     ) -> None:
         """Publishes /imu/data and zero-referenced filtered yaw on /imu/yaw."""
         if self._closed or not rclpy.ok():
@@ -283,20 +282,31 @@ class Silver2ROS2Bridge:
         self._yaw_msg.data = rel_yaw
         self._yaw_pub.publish(self._yaw_msg)
 
+        if gyro_cov_diag is not None:
+            self._imu_msg.angular_velocity_covariance = [
+                float(gyro_cov_diag[0]), 0.0, 0.0,
+                0.0, float(gyro_cov_diag[1]), 0.0,
+                0.0, 0.0, float(gyro_cov_diag[2]),
+            ]
+        if accel_cov_diag is not None:
+            self._imu_msg.linear_acceleration_covariance = [
+                float(accel_cov_diag[0]), 0.0, 0.0,
+                0.0, float(accel_cov_diag[1]), 0.0,
+                0.0, 0.0, float(accel_cov_diag[2]),
+            ]
+
         if self._bag_writer is not None:
-            stamp_ns = int(round(self._last_sim_time_s * 1_000_000_000))
             self._bag_writer.write(
                 self.imu_topic,
                 serialize_message(self._imu_msg),
-                stamp_ns,
+                self._sim_stamp_ns,
             )
 
     def _on_ocean_current(self, msg: Vector3) -> None:
         self._latest_ocean_current = (float(msg.x), float(msg.y), float(msg.z))
         if self._bag_writer is not None and not self._closed:
-            stamp_ns = int(round(self._last_sim_time_s * 1_000_000_000))
             self._bag_writer.write(
-                self.ocean_current_topic, serialize_message(msg), stamp_ns
+                self.ocean_current_topic, serialize_message(msg), self._sim_stamp_ns
             )
 
     def get_ocean_current(self) -> Tuple[float, float, float]:
@@ -315,9 +325,8 @@ class Silver2ROS2Bridge:
             y=float(current_xyz[1]),
             z=float(current_xyz[2]),
         )
-        stamp_ns = int(round(self._last_sim_time_s * 1_000_000_000))
         self._bag_writer.write(
-            self.ocean_current_topic, serialize_message(msg), stamp_ns
+            self.ocean_current_topic, serialize_message(msg), self._sim_stamp_ns
         ) 
 
     def close(self) -> None:

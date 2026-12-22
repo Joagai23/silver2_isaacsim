@@ -118,6 +118,12 @@ class WarpHexapodCPGController:
             for u in unique_phases
         ]
 
+        group_ids_host = np.zeros(self.num_legs, dtype=np.int32)
+        for g_idx, group in enumerate(self.gait_groups):
+            for leg_idx in group:
+                group_ids_host[leg_idx] = g_idx
+        self.group_ids = wp.array(group_ids_host, dtype=wp.int32, device=self.device)
+
         print(f"[INFO] Gait '{gait_name}' loaded with {len(self.gait_groups)} dynamic coordination groups:")
         for g_idx, group in enumerate(self.gait_groups):
             print(f"  Group {g_idx} (phase = {unique_phases[g_idx]:.3f}): Legs {group}")
@@ -145,6 +151,7 @@ class WarpHexapodCPGController:
 
             self.state = wp.array(state_host, dtype=wp.vec2, device=self.device)
             self.state_next = wp.array(state_host, dtype=wp.vec2, device=self.device)
+            self.contact_state.zero_()
 
     def step_cpg(self, contact_forces: Optional[wp.array(dtype=wp.vec3)] = None):
         """
@@ -158,20 +165,20 @@ class WarpHexapodCPGController:
             # Evaluate contacts and early touchdown resets
             self.apply_phase_resetting(contact_forces)
 
-            # Tripod Phase Lock Enforcement
-            st_np = self.state.numpy()
-            for group in self.gait_groups:
-                if len(group) > 1:
-                    group_touched_down = any(
-                        st_np[idx, 0] >= self.radius - 0.01 and abs(st_np[idx, 1]) <= 0.1 
-                        for idx in group
-                    )
-                    if group_touched_down:
-                        for idx in group:
-                            if st_np[idx, 1] < 0.0:
-                                st_np[idx] = [self.radius, 0.0]
-
-            self.state = wp.array(st_np, dtype=wp.vec2, device=self.device)
+            # GPU-only inter-leg phase lock (zero host sync)
+            wp.launch(
+                kernel=enforce_group_phase_lock_kernel,
+                dim=self.num_legs,
+                inputs=[
+                    self.state,
+                    self.state_next,
+                    self.group_ids,
+                    self.num_legs,
+                    self.radius,
+                ],
+                device=self.device,
+            )
+            self.state, self.state_next = self.state_next, self.state
 
         coupling_weight = self.coupling_strength / float(self.num_legs - 1)
 

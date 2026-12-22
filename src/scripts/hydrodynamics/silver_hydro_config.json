@@ -1,6 +1,6 @@
 {
     "globals": {
-        "waterDensity": 1025.0,
+        "waterDensity": 1000.0, 
         "gravity": 9.81,
         "oceanCurrent": [0.0, 0.0, 0.0]
     },
@@ -15,7 +15,7 @@
             "linearDragCoefficient": 1.26,
             "xDimension": 0.26,
             "yDimension": 0.26,
-            "zDimension": 0.27
+            "zDimension": 0.295
         },
         "coxa": {
             "angularAddedMassCoefficient": 0.10,

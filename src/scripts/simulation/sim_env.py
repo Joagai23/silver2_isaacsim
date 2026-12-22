@@ -38,7 +38,6 @@ from src.scripts.silver2_constants.isaac_constants import (
 _TORCH_ASSIGN_PATCHED = False
 
 def patch_torch_assign() -> None:
-    """Idempotently patches Isaac Sim's torch assign helper to prevent cross-device errors."""
     global _TORCH_ASSIGN_PATCHED
     if _TORCH_ASSIGN_PATCHED:
         return
@@ -283,6 +282,7 @@ class Silver2SimEnv:
             dtype=torch.long,
             device=self.device,
         )
+        self.newton_to_canonical = torch.argsort(self.canonical_to_newton)
 
         standing_deg = np.array(SILVER2_STANDING_ANGLES_DEG, dtype=np.float32).flatten()
         standing_rad = np.deg2rad(standing_deg).astype(np.float32)
@@ -291,6 +291,10 @@ class Silver2SimEnv:
 
         self.robot_view.set_joint_positions(self.standing_targets_newton)
         self.robot_view.set_joint_velocities(torch.zeros_like(self.standing_targets_newton))
+
+        self._last_q_curr = self.standing_targets_newton.clone()
+        self._last_q_vels = torch.zeros_like(self.standing_targets_newton)
+        self._last_tau_efforts = torch.zeros_like(self.standing_targets_newton)
 
     def set_ocean_current_scale(self, scale: float) -> None:
         """Scales the active ocean current vector."""
@@ -387,7 +391,31 @@ class Silver2SimEnv:
             -MAX_TORQUE,
             MAX_TORQUE,
         )
+        
+        self._last_q_curr = q_curr
+        self._last_q_vels = q_vels
+        self._last_tau_efforts = tau_efforts
         return q_curr, q_vels, tau_efforts, continuous_forces
+
+    def get_canonical_joint_state(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns latest (q, q_dot, tau) reshaped to canonical leg order (6, 3)."""
+        n2c = self.newton_to_canonical
+        return (
+            self._last_q_curr[0, n2c].reshape(6, 3),
+            self._last_q_vels[0, n2c].reshape(6, 3),
+            self._last_tau_efforts[0, n2c].reshape(6, 3),
+        )
+
+    def get_canonical_feet_kinematics(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Ground-truth world-frame tibia positions (6, 3) and linear velocities (6, 3) in canonical order."""
+        f_pos, _ = self.feet_view.get_world_poses(clone=False)
+        f_vel = self.feet_view.get_velocities(clone=False)
+        if f_pos.dim() == 3:
+            f_pos = f_pos.squeeze(0)
+        if f_vel.dim() == 3:
+            f_vel = f_vel.squeeze(0)
+        idx = self.feet_to_canonical
+        return f_pos[idx], f_vel[idx, :3]
 
     def settle(
         self,

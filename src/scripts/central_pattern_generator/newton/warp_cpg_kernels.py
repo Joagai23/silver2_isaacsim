@@ -291,3 +291,32 @@ def apply_phase_resetting_kernel(
     # Early Ground Contact: Case A
     if curr_c == 1 and yi < -epsilon_y and xi > float(0.0):
         state[i] = wp.vec2(radius, float(0.0))
+
+@wp.kernel
+def enforce_group_phase_lock_kernel(
+    state_in: wp.array(dtype=wp.vec2),
+    state_out: wp.array(dtype=wp.vec2),
+    group_ids: wp.array(dtype=wp.int32),
+    num_legs: int,
+    radius: float,
+):
+    """GPU-only inter-leg phase lock matching the original tripod group-sync logic."""
+    i = wp.tid()
+    st_i = state_in[i]
+    xi = st_i[0]
+    yi = st_i[1]
+    my_group = group_ids[i]
+
+    group_size = int(0)
+    group_triggered = int(0)
+    for j in range(num_legs):
+        if group_ids[j] == my_group:
+            group_size += 1
+            st_j = state_in[j]
+            if st_j[0] >= (radius - 0.01) and wp.abs(st_j[1]) <= 0.1:
+                group_triggered = 1
+
+    if group_size > 1 and group_triggered == 1 and yi < float(0.0):
+        state_out[i] = wp.vec2(radius, float(0.0))
+    else:
+        state_out[i] = st_i

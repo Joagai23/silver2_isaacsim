@@ -32,6 +32,8 @@ SETTLE_DURATION_S = 2.0
 ENABLE_ROS2_BRIDGE = True
 ROS2_CMD_TIMEOUT_S = None  # Set e.g. 0.5 for live teleop watchdog; None holds last --once cmd
 RECORD_SIM_BAG = True
+ENABLE_IMU_NOISE = True
+RECORD_ESTIMATOR_DATASET = False
 BAG_STORAGE_ID = "mcap"
 
 TEST_DURATION_S = 65.0
@@ -77,10 +79,13 @@ from sim_env import Silver2SimEnv
 from src.scripts.silver2_constants.isaac_constants import SILVER2_TOTAL_MASS
 from src.scripts.silver2_constants.twist_interface import TwistCommand, TwistMapper
 from telemetry import BenchmarkTelemetry
+from proprioceptive_state import ProprioceptiveState
+from src.scripts.estimation.imu_noise_model import ImuNoiseConfig, ImuNoiseModel
 
 USD_PATH = PROJECT_ROOT / "src/scenes/newton/silver2_scaffolding.usd"
 JSON_CONFIG_PATH = PROJECT_ROOT / "src/scripts/hydrodynamics/silver_hydro_config.json"
 SIM_BAG_OUTPUT_DIR = PROJECT_ROOT / "bags" / "sim"
+ESTIMATOR_DATASET_DIR = PROJECT_ROOT / "datasets" / "phase1_rollouts"
 ROBOT_WEIGHT = SILVER2_TOTAL_MASS * 9.81
 DEFAULT_TWIST_CMD = TwistCommand(vx=0.000, vy=0.000, wz=0.000)
 
@@ -109,6 +114,11 @@ def main() -> None:
                 orientation_filter_size=1,
             )
         )
+        imu_noise = ImuNoiseModel(
+            dt=CTRL_DT,
+            config=ImuNoiseConfig(enabled=ENABLE_IMU_NOISE),
+        )
+        dataset_frames = []
 
         twist_mapper = TwistMapper(
             cpg_ref_speed=TARGET_SPEED,
@@ -175,29 +185,71 @@ def main() -> None:
             # Decimated Control Step
             if step % DECIMATION_RATIO == 0:
                 ramp = min(1.0, (step + 1) / float(RAMP_STEPS))
+                sim_time_s = step * SIM_DT
+
+                # Always sample & corrupt native IMU (independent of ROS 2 bridge)
+                imu_frame = imu_sensor.get_data()
+                imu_sample = imu_noise.corrupt(
+                    orientation_wxyz=imu_frame["orientation"],
+                    angular_velocity=imu_frame["angular_velocity"],
+                    linear_acceleration=imu_frame["linear_acceleration"],
+                )
 
                 if ros_bridge is not None:
-                    ros_bridge.publish_clock(step * SIM_DT)
+                    ros_bridge.publish_clock(sim_time_s)
                     active_cmd = ros_bridge.get_twist_command()
-                    imu_frame = imu_sensor.get_data()
                     ros_bridge.publish_imu(
-                        orientation_wxyz=imu_frame["orientation"],
-                        angular_velocity=imu_frame["angular_velocity"],
-                        linear_acceleration=imu_frame["linear_acceleration"],
+                        orientation_wxyz=imu_sample.orientation_wxyz,
+                        angular_velocity=imu_sample.angular_velocity,
+                        linear_acceleration=imu_sample.linear_acceleration,
+                        gyro_cov_diag=imu_noise.gyro_cov_diag,
+                        accel_cov_diag=imu_noise.accel_cov_diag,
                     )
                     env.set_ocean_current(ros_bridge.get_ocean_current())
 
                 if SETTLE_IN_STILL_WATER and RAMP_OCEAN_CURRENT:
                     env.set_ocean_current_scale(ramp)
 
+                # Ground-truth filtered forces kept ONLY for telemetry & offline dataset labeling
                 if step > 0:
                     mean_forces = accumulated_forces / float(DECIMATION_RATIO)
                     accumulated_forces.zero_()
                     filtered_forces = 0.8 * filtered_forces + 0.2 * mean_forces[env.feet_to_canonical]
 
-                newton_targets = controller.step(active_cmd, ramp, filtered_forces, step)
+                q_can, q_dot_can, tau_can = env.get_canonical_joint_state()
+                proprio = ProprioceptiveState(
+                    sim_time_s=sim_time_s,
+                    q_canonical=q_can,
+                    q_dot_canonical=q_dot_can,
+                    tau_canonical=tau_can,
+                    imu=imu_sample,
+                )
+
+                newton_targets = controller.step(active_cmd, ramp, proprio, step)
                 curr_pos, curr_rot = env.robot_view.get_world_poses(clone=False)
                 telemetry.record_pose(curr_pos, curr_rot)
+
+                if RECORD_ESTIMATOR_DATASET:
+                    curr_vel = env.robot_view.get_velocities(clone=False)[0]
+                    gt_feet_pos, gt_feet_vel = env.get_canonical_feet_kinematics()
+                    dataset_frames.append({
+                        "t": sim_time_s,
+                        "cmd": np.array([active_cmd.vx, active_cmd.vy, active_cmd.wz], dtype=np.float32),
+                        "q": q_can.detach().cpu().numpy(),
+                        "q_dot": q_dot_can.detach().cpu().numpy(),
+                        "tau": tau_can.detach().cpu().numpy(),
+                        "imu_gyro": imu_sample.angular_velocity.astype(np.float64),
+                        "imu_accel": imu_sample.linear_acceleration.astype(np.float64),
+                        "imu_ori_gt": imu_sample.orientation_wxyz.astype(np.float64),
+                        "gt_gyro_bias": imu_sample.gt_gyro_bias.astype(np.float64),
+                        "gt_accel_bias": imu_sample.gt_accel_bias.astype(np.float64),
+                        "gt_contact_forces": filtered_forces.detach().cpu().numpy(),
+                        "gt_feet_pos": gt_feet_pos.detach().cpu().numpy(),
+                        "gt_feet_vel": gt_feet_vel.detach().cpu().numpy(),
+                        "gt_base_pos": curr_pos[0].detach().cpu().numpy(),
+                        "gt_base_quat_wxyz": curr_rot[0].detach().cpu().numpy(),
+                        "gt_base_vel": curr_vel.detach().cpu().numpy(),
+                    })
 
             # Hydrodynamics & Physics Substep
             was_clipped = env.step_hydrodynamics()
@@ -231,6 +283,12 @@ def main() -> None:
             max_phys_accel=MAX_PHYS_ACCEL,
         )
     finally:
+        if RECORD_ESTIMATOR_DATASET and dataset_frames:
+            ESTIMATOR_DATASET_DIR.mkdir(parents=True, exist_ok=True)
+            out_path = ESTIMATOR_DATASET_DIR / f"silver2_{CONTROLLER_TYPE.lower()}_{time.strftime('%Y%m%d_%H%M%S')}.npz"
+            packed = {k: np.stack([f[k] for f in dataset_frames], axis=0) for k in dataset_frames[0]}
+            np.savez_compressed(out_path, **packed)
+            print(f"[INFO] Saved estimator rollout ({len(dataset_frames)} frames) -> {out_path}", flush=True)
         if ros_bridge is not None:
             ros_bridge.close()
         if env is not None:

@@ -26,7 +26,7 @@ class BenchmarkTelemetry:
         robot_weight: float,
         sim_dt: float,
         ramp_steps: int,
-        static_submerged_weight_n: float = 20.54,
+        static_submerged_weight_n: float = 9.81,
     ):
         pos_1d = settled_pos[0] if settled_pos.ndim > 1 else settled_pos
         rot_1d = settled_rot[0] if settled_rot.ndim > 1 else settled_rot

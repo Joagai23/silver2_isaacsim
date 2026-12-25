@@ -15,7 +15,7 @@
             "linearDragCoefficient": 1.26,
             "xDimension": 0.26,
             "yDimension": 0.26,
-            "zDimension": 0.2925
+            "zDimension": 0.295
         },
         "coxa": {
             "angularAddedMassCoefficient": 0.10,

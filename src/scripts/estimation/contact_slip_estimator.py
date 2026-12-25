@@ -38,8 +38,8 @@ class ContactSlipConfig:
     w_dyn: float = 0.35      # Underwater GRF dynamics confirming cue
 
     # Forward kinematics height sigmoid: P_kin = sigmoid(-(h - h_thresh) / h_scale)
-    height_thresh_m: float = 0.009
-    height_scale_m: float = 0.0035
+    height_thresh_m: float = 0.005
+    height_scale_m: float = 0.0030
     plane_alpha: float = 0.20          # EMA smoothing for local stance terrain plane
 
     # Differential kinematics speed likelihood

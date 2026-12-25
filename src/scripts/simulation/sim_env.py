@@ -101,8 +101,12 @@ def audit_and_repair_joints(stage, robot_root_path: str) -> None:
                     prim.GetAttribute("physics:contactReport").Set(True)
 
 
-def setup_newton_scene(stage, physics_scene_path: str = "/physicsScene") -> None:
-    """Configures USD PhysicsScene attributes for Newton GPU execution."""
+def setup_newton_scene(
+    stage,
+    physics_scene_path: str = "/physicsScene",
+    sim_dt: float = 0.002,
+) -> None:
+    """Configures USD PhysicsScene attributes and locks all Newton/MuJoCo clocks to sim_dt."""
     scene_prim = stage.GetPrimAtPath(physics_scene_path)
     if not scene_prim.IsValid():
         scene = UsdPhysics.Scene.Define(stage, physics_scene_path)
@@ -116,6 +120,18 @@ def setup_newton_scene(stage, physics_scene_path: str = "/physicsScene") -> None
         scene_prim.GetAttribute("physics:engine").Set("Newton")
     else:
         scene_prim.CreateAttribute("physics:engine", Sdf.ValueTypeNames.Token).Set("Newton")
+
+    # Lock MuJoCo and Newton USD scene clocks to sim_dt
+    sim_hz = int(round(1.0 / float(sim_dt)))
+    if scene_prim.HasAttribute("mjc:option:timestep"):
+        scene_prim.GetAttribute("mjc:option:timestep").Set(float(sim_dt))
+    else:
+        scene_prim.CreateAttribute("mjc:option:timestep", Sdf.ValueTypeNames.Double).Set(float(sim_dt))
+
+    if scene_prim.HasAttribute("newton:timeStepsPerSecond"):
+        scene_prim.GetAttribute("newton:timeStepsPerSecond").Set(sim_hz)
+    else:
+        scene_prim.CreateAttribute("newton:timeStepsPerSecond", Sdf.ValueTypeNames.Int).Set(sim_hz)
 
 
 def get_silver2_link_paths(stage, robot_root_path: str) -> List[str]:
@@ -169,7 +185,7 @@ class Silver2SimEnv:
 
         stage = get_current_stage()
         audit_and_repair_joints(stage, robot_root_path=robot_prim_path)
-        setup_newton_scene(stage, physics_scene_path)
+        setup_newton_scene(stage, physics_scene_path, sim_dt=self.sim_dt)
         SimulationManager.switch_physics_engine("newton")
 
         # Initialize World and Newton solver settings
@@ -188,12 +204,18 @@ class Silver2SimEnv:
 
         ns = newton_ext.acquire_stage()
         if ns is not None:
+            ns.cfg.physics_frequency = float(round(1.0 / self.sim_dt))
             ns.cfg.solver_cfg.nconmax = 1000
             ns.cfg.solver_cfg.njmax = 1200
             if hasattr(ns.cfg.solver_cfg, "num_iterations"):
                 ns.cfg.solver_cfg.num_iterations = 32
             if hasattr(ns.cfg.solver_cfg, "num_ls_iterations"):
                 ns.cfg.solver_cfg.num_ls_iterations = 6
+        phys_dt = float(self.world.get_physics_dt())
+        rend_dt = float(self.world.get_rendering_dt())
+        assert abs(phys_dt - self.sim_dt) < 1e-6 and abs(rend_dt - self.sim_dt) < 1e-6, (
+            f"Timestep mismatch! sim_dt={self.sim_dt}, physics_dt={phys_dt}, rendering_dt={rend_dt}"
+        )
 
         # Discover rigid links and build RigidPrim / Articulation views
         link_paths = get_silver2_link_paths(stage, robot_prim_path)
